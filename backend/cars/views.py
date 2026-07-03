@@ -1,19 +1,18 @@
-import threading
-from rest_framework import status, mixins, viewsets
+from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAdminUser, IsAuthenticated, IsAuthenticatedOrReadOnly, AllowAny
+from rest_framework.permissions import IsAuthenticated, IsAuthenticatedOrReadOnly, AllowAny
 from rest_framework.response import Response
-from rest_framework.exceptions import ValidationError, NotFound
 from .models import CarBrand, CarModel, CarGeneration, CarListing, CarImage, CarAnalytics, CurrencyRate
 from .permissions import IsAdminOrReadOnly, IsOwnerOrReadOnly
 from .serializers import CarBrandSerializer, CarModelSerializer, CarGenerationSerializer, CarListingSerializer, \
     CarImageUploadSerializer, CurrencyRateSerializer
 from django.core.cache import cache
-from .services import get_ai_car_analytics, bg_fetch_ai_analytics
 from django_filters.rest_framework import DjangoFilterBackend
 from .filters import CarModelFilter, CarGenerationFilter, CarListingFilter
 from drf_spectacular.utils import extend_schema, OpenApiParameter
 from drf_spectacular.types import OpenApiTypes
+from .tasks import run_analytics_task
+from .services import generate_prompt_text
 
 
 class CarBrandViewSet(viewsets.ModelViewSet):
@@ -33,7 +32,6 @@ class CarModelViewSet(viewsets.ModelViewSet):
         if self.detail:
             return queryset
         return super().filter_queryset(queryset)
-
 
 
 class CarGenerationViewSet(viewsets.ModelViewSet):
@@ -67,13 +65,14 @@ class CarGenerationViewSet(viewsets.ModelViewSet):
     def ai_valuation(self, request, pk=None):
         generation = self.get_object()
         car_model = generation.model
+        brand_name = car_model.brand.name
 
         year = request.query_params.get('year')
         fuel_type = request.query_params.get('fuel_type')
         engine_volume = request.query_params.get('engine_volume')
         transmission = request.query_params.get('transmission')
 
-        if not all([year, fuel_type, engine_volume]):
+        if not all([year, fuel_type, engine_volume, transmission]):
             return Response(
                 {"detail": "Параметры year, fuel_type, engine_volume и transmission обязательны."},
                 status=status.HTTP_400_BAD_REQUEST
@@ -97,11 +96,27 @@ class CarGenerationViewSet(viewsets.ModelViewSet):
             elif analytics_obj.status == "pending":
                 return Response(
                     {"status": "pending",
-                     "message": "Аналитика генерируется нейросетью. Пожалуйста, обновите страницу через несколько секунд."},
+                     "message": "Аналитика генерируется нейросетью. Обновите страницу через несколько секунд."},
                     status=status.HTTP_202_ACCEPTED,
                 )
             elif analytics_obj.status == "failed":
-                analytics_obj.delete()
+                updated_count = CarAnalytics.objects.filter(
+                    id=analytics_obj.id,
+                    status="failed"
+                ).update(status="pending", ai_data=None)
+
+                if updated_count == 1:
+                    prompt = generate_prompt_text(brand_name, car_model.name, generation.name, year, fuel_type,
+                                                engine_volume, transmission)
+                    run_analytics_task.delay(analytics_obj.id, prompt, redis_key)
+
+                return Response(
+                    {
+                        "status": "pending",
+                        "message": "Предыдущая попытка сорвалась из-за сбоя ИИ. Запущена повторная генерация."
+                    },
+                    status=status.HTTP_202_ACCEPTED
+                )
 
         new_analytics = CarAnalytics.objects.create(
             generation=generation, year=year, fuel_type=fuel_type,
@@ -109,19 +124,9 @@ class CarGenerationViewSet(viewsets.ModelViewSet):
             status='pending'
         )
 
-        brand_name = car_model.brand.name
-        prompt = (
-            f"Сделай подробный экспертный анализ автомобиля {brand_name} {car_model.name} ({generation.name}). "
-            f"Год выпуска: {year}, Тип топлива: {fuel_type}, Объем двигателя: {engine_volume}л., Коробка передач: {transmission}"
-            f"Опиши болячки, надежность этой связки мотора и коробки, а также вердикт по рынку. "
-            f"Ответ верни строго в формате JSON с ключами: market_summary (строка), common_problems (массив строк), verdict (строка)."
-        )
-
-        t = threading.Thread(
-            target=bg_fetch_ai_analytics,
-            args=(new_analytics.id, prompt, redis_key),
-        )
-        t.start()
+        prompt = generate_prompt_text(brand_name, car_model.name, generation.name, year, fuel_type, engine_volume,
+                                    transmission)
+        run_analytics_task.delay(new_analytics.id, prompt, redis_key)
 
         return Response({
             "status": "pending",
@@ -136,17 +141,14 @@ class CarListingViewSet(viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend]
     filterset_class = CarListingFilter
 
-
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)
-
 
     @action(detail=False, methods=["GET"], permission_classes=[IsAuthenticated])
     def my(self, request):
         user_listings = CarListing.objects.filter(user=request.user).order_by("-created_at")
         serializer = CarListingSerializer(user_listings, many=True)
         return Response(serializer.data)
-
 
     @action(detail=True, methods=["POST"], permission_classes=[IsAuthenticated], serializer_class=CarImageUploadSerializer)
     def upload_image(self, request, pk=None):

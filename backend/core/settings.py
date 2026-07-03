@@ -149,7 +149,7 @@ SIMPLE_JWT = {
 
 CELERY_BEAT_SCHEDULE = {
     'update-exchange-rates-every-day': {
-        'task': 'cars.services.update_exchange_rates_task',
+        'task': 'cars.tasks.update_exchange_rates_task',
         'schedule': crontab(hour=1, minute=0)
     },
 }
